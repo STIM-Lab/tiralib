@@ -1164,11 +1164,13 @@ namespace tira {
         Type pi_term = TV_PI * sqrt(TV_PI) / 2.0;
         Type sig1_3 = sigma1 * sigma1 * sigma1;
         Type sig2_3 = sigma2 * sigma2 * sigma2;
-        Type num1 = pow(2, 2 * p + 1) * factorial(p) * factorial(p);
+        // ratio = 2^(2p+1) (p!)^2 / (2p+1)!, as a product because the factorials overflow float at p >= 17
+        Type ratio = Type(2);
+        for (unsigned k = 1; k <= p; ++k)
+            ratio *= Type(2 * k) / Type(2 * k + 1);
         Type num2 = 2.0;
-        Type den1 = factorial(2 * p + 1);
         Type den2 = 2 * p + 1;
-        return pi_term * ((sig1_3 * num1 / den1) + (sig2_3 * num2 / den2));
+        return pi_term * ((sig1_3 * ratio) + (sig2_3 * num2 / den2));
     }
 
     /**
@@ -1750,6 +1752,10 @@ namespace tira {
                 Receiver[1][1] += scale * V[1][1]; Receiver[1][2] += scale * V[1][2];
                 Receiver[2][2] += scale * V[2][2];
             }
+            // Mirror the upper triangle into the lower triangle
+            Receiver[1][0] = Receiver[0][1];
+            Receiver[2][0] = Receiver[0][2];
+            Receiver[2][1] = Receiver[1][2];
             return Receiver;
         }
 
@@ -1781,7 +1787,7 @@ namespace tira {
             const auto NB = build_neighbors3d((int)w, sigma);
 
             const float sticknorm = 1.0f / sticknorm3(sigma.x, sigma.y, power);
-            const float platenorm = 1.0f / float(TV_PI);
+            const float platenorm = (2.0f / float(TV_PI)) * sticknorm;
             
             // O(N * w^3) complexity
             for (unsigned int x0 = 0; x0 < s0; x0++) {
@@ -2762,7 +2768,7 @@ namespace tira {
             HANDLE_ERROR(cudaMemset(gpuOut, 0, out_bytes));
 
             const float sticknorm = 1.0f / sticknorm3(sigma1, sigma2, power);
-            const float platenorm = 1.0f / (float)TV_PI;
+            const float platenorm = (2.0f / (float)TV_PI) * sticknorm;
 
             // Build/upload neighbor table for TK voting
             const glm::vec2 sig(sigma1, sigma2);
