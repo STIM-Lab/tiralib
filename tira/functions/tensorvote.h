@@ -1230,14 +1230,14 @@ namespace tira {
     * Valid for c > b and 0 <= z <= 1. Every term of the sum is then positive, so no digits are
     * lost to cancellation at large p (the usual alternating series fails above p = 40).
     */
-    CUDA_CALLABLE static double hyp2f1_neg_p(const unsigned p, const double b, const double c, const double z) {
-        const double w = 1.0 - z;
-        double sum = 1.0;
-        double term = 1.0;
+    CUDA_CALLABLE static float hyp2f1_neg_p(const unsigned p, const float b, const float c, const float z) {
+        const float w = 1.0f - z;
+        float sum = 1.0f;
+        float term = 1.0f;
 
         for (unsigned k = 0; k < p; ++k) {
-            const double k_d = static_cast<double>(k);
-            term *= z * static_cast<double>(p - k) * (c - b + k_d) / ((k_d + 1.0) * (c + k_d));
+            const float k_d = static_cast<float>(k);
+            term *= z * static_cast<float>(p - k) * (c - b + k_d) / ((k_d + 1.0f) * (c + k_d));
             sum = sum * w + term;
         }
         return sum;
@@ -1261,10 +1261,10 @@ namespace tira {
     template<typename Dir, typename Vec>
     CUDA_CALLABLE void platevote3_accumulate_kernel(float& m00, float& m01, float& m02, float& m11, float& m12, float& m22,
         const Dir& d, const float c1, const float c2, const Vec& n, const unsigned power, const float scale,
-        const double K0, const double K1)
+        const float K0, const float K1)
     {
         // A zero-vector has no orientation and cannot vote
-        if (!(n.x * n.x + n.y * n.y + n.z * n.z > TV_EPSILON)) return;
+        if (!(n.x * n.x + n.y * n.y + n.z * n.z > float(TV_EPSILON))) return;
 
         // Part of d inside the plate plane. Its length a is not taken from sqrt(1 - h*h), which would be 1 for d = 0
         const float h = n.x * d.x + n.y * d.y + n.z * d.z;
@@ -1294,17 +1294,17 @@ namespace tira {
         const float rz = xz - 2.0f * a * d.z;
 
         // Integrals over the stick directions
-        double a2 = double(a) * double(a);
-        if (a2 > 1.0) a2 = 1.0;
-        double a2p = 1.0;
+        float a2 = a * a;
+        if (a2 > 1.0f) a2 = 1.0f;
+        float a2p = 1.0f;
         for (unsigned i = 0; i < power; ++i) a2p *= a2;
-        const double J0 = 0.5 * TV_PI * hyp2f1_neg_p(power, 1.5, 2.0, a2);
-        const double J1 = TV_PI * hyp2f1_neg_p(power, 0.5, 1.0, a2);
-        const double X = c1 * J0 + c2 * a2p * K0;
-        const double Y = c1 * J1 + c2 * a2p * K1;
+        const float J0 = 0.5f * float(TV_PI) * hyp2f1_neg_p(power, 1.5f, 2.0f, a2);
+        const float J1 = float(TV_PI) * hyp2f1_neg_p(power, 0.5f, 1.0f, a2);
+        const float X = c1 * J0 + c2 * a2p * K0;
+        const float Y = c1 * J1 + c2 * a2p * K1;
 
-        const float tr = scale * float(X);
-        const float ty = scale * float(Y - X);
+        const float tr = scale * X;
+        const float ty = scale * (Y - X);
         m00 += tr * rx * rx + ty * yx * yx; m01 += tr * rx * ry + ty * yx * yy; m02 += tr * rx * rz + ty * yx * yz;
         m11 += tr * ry * ry + ty * yy * yy; m12 += tr * ry * rz + ty * yy * yz; m22 += tr * rz * rz + ty * yz * yz;
     }
@@ -2552,7 +2552,7 @@ namespace tira {
             const float3 dn, const float c1, const float c2, unsigned power, const float3 evec0, float scale, const unsigned samples) {
             // A zero-vector has no orientation and cannot vote
             const float evec_len2 = evec0.x * evec0.x + evec0.y * evec0.y + evec0.z * evec0.z;
-            if (samples == 0u || !(evec_len2 > TV_EPSILON)) return;
+            if (samples == 0u || !(evec_len2 > float(TV_EPSILON))) return;
 
             const float invnorm = rsqrtf(evec_len2);
             const float3 n = make_float3(evec0.x * invnorm, evec0.y * invnorm, evec0.z * invnorm);
@@ -2579,7 +2579,7 @@ namespace tira {
         }
 
         __global__ static void global_platevote3(glm::mat3* VT, const float* L, const float* Q_small, const DeviceNeighbor3D* d_neigbors_glob,
-            int nb_count, int usedConst, unsigned int power, float norm, int s0, int s1, int s2, unsigned samples, double K0_d, double K1_d) {
+            int nb_count, int usedConst, unsigned int power, float norm, int s0, int s1, int s2, unsigned samples, float K0, float K1) {
             int x2 = blockDim.x * blockIdx.x + threadIdx.x;
             int x1 = blockDim.y * blockIdx.y + threadIdx.y;
             int x0 = blockDim.z * blockIdx.z + threadIdx.z;
@@ -2613,7 +2613,7 @@ namespace tira {
                 // Closed form (samples == 0) or numerical integration (power + 2 samples are exact)
                 if (samples == 0)
                     platevote3_accumulate_kernel(m00, m01, m02, m11, m12, m22,
-                        nb.d, nb.c1, nb.c2, evec0, power, scale, K0_d, K1_d);
+                        nb.d, nb.c1, nb.c2, evec0, power, scale, K0, K1);
                 else
                     plate3_numerical_device(m00, m01, m02, m11, m12, m22,
                         nb.d, nb.c1, nb.c2, power, evec0, scale, samples);
@@ -2822,7 +2822,7 @@ namespace tira {
                     K1 = boost::math::beta(0.5, p_d + 0.5);
                 }
                 global_platevote3<<<blocks, threads>>>(gpuOut, gpuL, gpuV0, d_nb.d_ptr, d_nb.count, d_nb.used_const ? 1 : 0,
-                    power, platenorm, (int)s0, (int)s1, (int)s2, samples, K0, K1);
+                    power, platenorm, (int)s0, (int)s1, (int)s2, samples, float(K0), float(K1));
             }
             if (BALL) {
                 // Ball constants
