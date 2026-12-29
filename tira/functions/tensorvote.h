@@ -1865,13 +1865,13 @@ namespace tira {
          * @param s2        Volume size along third dimension.
          * @param STICK     If true, include stick votes.
          * @param PLATE     If true, include plate votes.
-         * @param samples   Plate samples: 0 = closed form, TV3_SAMPLES_AUTO = power + 2.
+         * @param samples   Plate samples: 0 = closed form (default), TV3_SAMPLES_AUTO = power + 2.
          *                  power + 2 samples are exact for whole-number powers.
          * @param BALL      If true, include ball votes.
          */
         inline void tensorvote_tk(glm::mat3* VT, const float* L, const glm::vec3* Q_large, const glm::vec3* Q_small,
         glm::vec2 sigma, unsigned int power, const unsigned w, const unsigned s0, const unsigned s1, const unsigned s2,
-        const bool STICK = true, const bool PLATE = true, unsigned samples = TV3_SAMPLES_AUTO,
+        const bool STICK = true, const bool PLATE = true, unsigned samples = 0,
         const bool BALL = true) {
 
             if (samples == TV3_SAMPLES_AUTO) samples = power + 2;       // exact for whole-number powers
@@ -1918,14 +1918,14 @@ namespace tira {
          * @param s2        Volume size along third dimension.
          * @param STICK     If true, include stick votes.
          * @param PLATE     If true, include plate votes.
-         * @param samples   Plate samples: 0 = closed form, TV3_SAMPLES_AUTO = power + 2.
+         * @param samples   Plate samples: 0 = closed form (default), TV3_SAMPLES_AUTO = power + 2.
          *                  power + 2 samples are exact for whole-number powers.
          * @param is_atv    If true, use analytical tensor voting instead of TK.
          * @param ball      If true, include ball votes. No effect when is_atv is true.
          */
         inline void tensorvote3(glm::mat3* VT, const glm::mat3* Vin,
         glm::vec2 sigma, unsigned int power, const unsigned w, const unsigned s0, const unsigned s1, const unsigned s2,
-        const bool stick = true, const bool plate = true, const unsigned samples = TV3_SAMPLES_AUTO, const bool is_atv = false,
+        const bool stick = true, const bool plate = true, const unsigned samples = 0, const bool is_atv = false,
         const bool ball = true) {
             const size_t n_voxels = size_t(s0 * s1 * s2);
 
