@@ -1151,6 +1151,19 @@ namespace tira {
         };
     
     /**
+    * @brief Integral of (1 - t^2)^p for t in [-1, 1], used by the 3D stick norm and the ball vote.
+    *
+    * Equals 2^(2p+1) (p!)^2 / (2p+1)!, as a product because the factorials overflow float at p >= 17
+    */
+    template <typename Type>
+    CUDA_CALLABLE static Type sphere_integral3(const unsigned p) {
+        Type ratio = Type(2);
+        for (unsigned k = 1; k <= p; ++k)
+            ratio *= Type(2 * k) / Type(2 * k + 1);
+        return ratio;
+    }
+
+    /**
     * @brief Normalization constant for 3D stick voting
     *
     * @tparam T        Floating point type
@@ -1164,10 +1177,7 @@ namespace tira {
         Type pi_term = TV_PI * sqrt(TV_PI) / 2.0;
         Type sig1_3 = sigma1 * sigma1 * sigma1;
         Type sig2_3 = sigma2 * sigma2 * sigma2;
-        // ratio = 2^(2p+1) (p!)^2 / (2p+1)!, as a product because the factorials overflow float at p >= 17
-        Type ratio = Type(2);
-        for (unsigned k = 1; k <= p; ++k)
-            ratio *= Type(2 * k) / Type(2 * k + 1);
+        Type ratio = sphere_integral3<Type>(p);
         Type num2 = 2.0;
         Type den2 = 2 * p + 1;
         return pi_term * ((sig1_3 * ratio) + (sig2_3 * num2 / den2));
@@ -1297,6 +1307,42 @@ namespace tira {
         const float ty = scale * float(Y - X);
         m00 += tr * rx * rx + ty * yx * yx; m01 += tr * rx * ry + ty * yx * yy; m02 += tr * rx * rz + ty * yx * yz;
         m11 += tr * ry * ry + ty * yy * yy; m12 += tr * ry * rz + ty * yy * yz; m22 += tr * rz * rz + ty * yz * yz;
+    }
+
+    /**
+    * @brief Accumulate one closed-form 3D ball vote contribution into a tensor.
+    *
+    * This is 3 times the average stick vote over all stick directions on the sphere:
+    * B = b_perp * I + (b_par - b_perp) * d d^T
+    *
+    * @param m00..m22  Upper triangle of the 3x3 tensor accumulator (modified in place).
+    * @param d         Normalized direction between voter and receiver (zero at the voter's own voxel).
+    * @param c1        Gaussian weight for sigma1.
+    * @param c2        Gaussian weight for sigma2.
+    * @param power     Ball-vote power (refinement exponent).
+    * @param scale     Scale from eigenvalues at the voter.
+    * @param b1        Precomputed 3 W / (2 (2 power + 3)), with W = sphere_integral3(power).
+    * @param b2        Precomputed 3 / ((2 power + 1) (2 power + 3)).
+    */
+    template<typename Dir>
+    CUDA_CALLABLE void ballvote3_accumulate_kernel(float& m00, float& m01, float& m02, float& m11, float& m12, float& m22,
+        const Dir& d, const float c1, const float c2, const unsigned power, const float scale,
+        const float b1, const float b2)
+    {
+        // The voter's own voxel has no direction, and its vote is the identity
+        if (d.x == 0.0f && d.y == 0.0f && d.z == 0.0f) {
+            m00 += scale; m11 += scale; m22 += scale;
+            return;
+        }
+
+        // Vote perpendicular to d and along d
+        const float b_perp = c1 * float(power + 1) * b1 + c2 * b2;
+        const float b_par  = c1 * b1 + c2 * float(2 * power + 1) * b2;
+
+        const float ti = scale * b_perp;
+        const float td = scale * (b_par - b_perp);
+        m00 += ti + td * d.x * d.x; m01 += td * d.x * d.y; m02 += td * d.x * d.z;
+        m11 += ti + td * d.y * d.y; m12 += td * d.y * d.z; m22 += ti + td * d.z * d.z;
     }
 
     /**
@@ -1759,16 +1805,59 @@ namespace tira {
         }
 
         /**
+         * @brief 3D ball vote tensor at a receiver voxel.
+         *
+         * Accumulates closed-form ball votes from all neighbors, scaled by L0 at each voter.
+         * No eigenvectors are needed.
+         *
+         * @param L      Volume of eigenvalues (L0, L1, L2) per voxel.
+         * @param NB     Precomputed neighbor offsets and decay factors.
+         * @param power  Ball-vote power (refinement exponent).
+         * @param b1     Precomputed ball constant for sigma1 (see ballvote3_accumulate_kernel).
+         * @param b2     Precomputed ball constant for sigma2.
+         * @param s0     Volume size along first dimension.
+         * @param s1     Volume size along second dimension.
+         * @param s2     Volume size along third dimension.
+         * @param x      Receiver voxel index (x0, x1, x2).
+         * @return       3x3 ball vote tensor at the receiver.
+         */
+        inline glm::mat3 tk_ballvote(const float* L, const std::vector<Neighbor3D>& NB, const unsigned power,
+        const float b1, const float b2, const unsigned s0, const unsigned s1, const unsigned s2, const glm::ivec3 x) {
+
+            const int x0 = x[0], x1 = x[1], x2 = x[2];
+
+            // Accumulate in symmetric 6-value form
+            float m00 = 0.0f, m01 = 0.0f, m02 = 0.0f;
+            float m11 = 0.0f, m12 = 0.0f, m22 = 0.0f;
+
+            for (const auto& n : NB) {                         // For each pixel in the window
+                const int r0 = x0 + n.dw; if ((unsigned)r0 >= s0) continue;
+                const int r1 = x1 + n.dv; if ((unsigned)r1 >= s1) continue;
+                const int r2 = x2 + n.du; if ((unsigned)r2 >= s2) continue;
+
+                // Smallest eigenvalue at the voter, with its sign
+                const unsigned base = (unsigned)r0 * s1 * s2 + (unsigned)r1 * s2 + (unsigned)r2;
+                const float l0 = L[3u * base];
+
+                ballvote3_accumulate_kernel(m00, m01, m02, m11, m12, m22, n.d, n.c1, n.c2, power, l0, b1, b2);
+            }
+
+            return glm::mat3(glm::vec3(m00, m01, m02),
+                             glm::vec3(m01, m11, m12),
+                             glm::vec3(m02, m12, m22));
+        }
+
+        /**
          * @brief Calculates a full 3D tensor voting kernel (TK) on CPU.
          *
-         * For each voxel, accumulates stick and/or plate votes from a cubic
+         * For each voxel, accumulates stick, plate and/or ball votes from a cubic
          * neighborhood using precomputed neighbors and eigen-frames.
          *
          * @param VT        Output volume of 3x3 vote tensors.
          * @param L         Volume of eigenvalues (L0, L1, L2) per voxel.
          * @param Q_large   Volume of largest eigenvectors (stick directions).
          * @param Q_small   Volume of smallest eigenvectors (plate normals).
-         * @param sigma     (sigma1, sigma2) for stick/plate decay.
+         * @param sigma     (sigma1, sigma2) for stick/plate/ball decay.
          * @param power     Voting power (refinement exponent).
          * @param w         Side length of cubic voting window.
          * @param s0        Volume size along first dimension.
@@ -1778,10 +1867,12 @@ namespace tira {
          * @param PLATE     If true, include plate votes.
          * @param samples   Plate samples: 0 = closed form, TV3_SAMPLES_AUTO = power + 2.
          *                  power + 2 samples are exact for whole-number powers.
+         * @param BALL      If true, include ball votes.
          */
         inline void tensorvote_tk(glm::mat3* VT, const float* L, const glm::vec3* Q_large, const glm::vec3* Q_small,
         glm::vec2 sigma, unsigned int power, const unsigned w, const unsigned s0, const unsigned s1, const unsigned s2,
-        const bool STICK = true, const bool PLATE = true, unsigned samples = TV3_SAMPLES_AUTO) {
+        const bool STICK = true, const bool PLATE = true, unsigned samples = TV3_SAMPLES_AUTO,
+        const bool BALL = true) {
 
             if (samples == TV3_SAMPLES_AUTO) samples = power + 2;       // exact for whole-number powers
 
@@ -1790,6 +1881,10 @@ namespace tira {
 
             const float sticknorm = 1.0f / sticknorm3(sigma.x, sigma.y, power);
             const float platenorm = (2.0f / float(TV_PI)) * sticknorm;
+
+            // Ball constants
+            const float b1 = 3.0f * sphere_integral3<float>(power) / float(2 * (2 * power + 3));
+            const float b2 = 3.0f / (float(2 * power + 1) * float(2 * power + 3));
             
             // O(N * w^3) complexity
             for (unsigned int x0 = 0; x0 < s0; x0++) {
@@ -1800,6 +1895,8 @@ namespace tira {
                             Vote += sticknorm * tk_stickvote(L, Q_large, NB, power, s0, s1, s2, glm::ivec3(x0, x1, x2));
                         if (PLATE)
                             Vote += platenorm * tk_platevote(L, Q_small, NB, power, s0, s1, s2, glm::ivec3(x0, x1, x2), samples);
+                        if (BALL)
+                            Vote += sticknorm * tk_ballvote(L, NB, power, b1, b2, s0, s1, s2, glm::ivec3(x0, x1, x2));
                         VT[x0 * s1 * s2 + x1 * s2 + x2] = Vote;
                     }
                 }
@@ -1813,7 +1910,7 @@ namespace tira {
          * @param L         Volume of eigenvalues (L0, L1, L2) per voxel.
          * @param Q_large   Volume of largest eigenvectors (stick directions).
          * @param Q_small   Volume of smallest eigenvectors (plate normals).
-         * @param sigma     (sigma1, sigma2) for stick/plate decay.
+         * @param sigma     (sigma1, sigma2) for stick/plate/ball decay.
          * @param power     refinement term.
          * @param w         Side length of cubic voting window.
          * @param s0        Volume size along first dimension.
@@ -1824,10 +1921,12 @@ namespace tira {
          * @param samples   Plate samples: 0 = closed form, TV3_SAMPLES_AUTO = power + 2.
          *                  power + 2 samples are exact for whole-number powers.
          * @param is_atv    If true, use analytical tensor voting instead of TK.
+         * @param ball      If true, include ball votes. No effect when is_atv is true.
          */
         inline void tensorvote3(glm::mat3* VT, const glm::mat3* Vin,
         glm::vec2 sigma, unsigned int power, const unsigned w, const unsigned s0, const unsigned s1, const unsigned s2,
-        const bool stick = true, const bool plate = true, const unsigned samples = TV3_SAMPLES_AUTO, const bool is_atv = false) {
+        const bool stick = true, const bool plate = true, const unsigned samples = TV3_SAMPLES_AUTO, const bool is_atv = false,
+        const bool ball = true) {
             const size_t n_voxels = size_t(s0 * s1 * s2);
 
             float* lambdas = tira::cpu::evals3_symmetric<float>(reinterpret_cast<const float*>(Vin), n_voxels);
@@ -1861,7 +1960,7 @@ namespace tira {
             }
             else {
                 tensorvote_tk(VT, lambdas, stick ? largest_v.data() : nullptr, 
-                            plate ? smallest_v.data() : nullptr,  sigma, power, w, s0, s1, s2, stick, plate, samples);
+                            plate ? smallest_v.data() : nullptr,  sigma, power, w, s0, s1, s2, stick, plate, samples, ball);
             }
             delete[] lambdas;
             delete[] thetas;
@@ -2525,6 +2624,44 @@ namespace tira {
             VT[base_r][2][0] += norm * m02; VT[base_r][2][1] += norm * m12; VT[base_r][2][2] += norm * m22;
         }
 
+        __global__ static void global_ballvote3(glm::mat3* VT, const float* L, const DeviceNeighbor3D* d_neighbors_glob,
+            int nb_count, int usedConst, unsigned int power, float norm, int s0, int s1, int s2, float b1, float b2) {
+
+            const int x2 = blockDim.x * blockIdx.x + threadIdx.x;
+            const int x1 = blockDim.y * blockIdx.y + threadIdx.y;
+            const int x0 = blockDim.z * blockIdx.z + threadIdx.z;
+            if (x0 >= s0 || x1 >= s1 || x2 >= s2)
+                return;
+            const unsigned base_r = (unsigned)x0 * (unsigned)s1 * (unsigned)s2 + (unsigned)x1 * (unsigned)s2 + (unsigned)x2;
+
+            // Accumulator for the receiver voxel (symmetric 3x3 matrix)
+            float m00 = 0.0f, m01 = 0.0f, m02 = 0.0f;
+            float m11 = 0.0f, m12 = 0.0f, m22 = 0.0f;
+
+            // Loop over neighbors
+            for (int k = 0; k < nb_count; ++k) {
+                const DeviceNeighbor3D& nb = (usedConst ? d_neighbors_const[k] : d_neighbors_glob[k]);
+
+                const int r0 = x0 + nb.dw;
+                const int r1 = x1 + nb.dv;
+                const int r2 = x2 + nb.du;
+                if ((unsigned)r0 >= (unsigned)s0 || (unsigned)r1 >= (unsigned)s1 || (unsigned)r2 >= (unsigned)s2)
+                    continue;   // out of bounds
+
+                // Smallest eigenvalue at the voter, with its sign
+                const unsigned base_voter = (unsigned)r0 * (unsigned)s1 * (unsigned)s2 + (unsigned)r1 * (unsigned)s2 + (unsigned)r2;
+                const float l0 = L[base_voter * 3u];
+
+                ballvote3_accumulate_kernel(m00, m01, m02, m11, m12, m22,
+                    nb.d, nb.c1, nb.c2, power, l0, b1, b2);
+            }
+
+            // Write back to VT
+            VT[base_r][0][0] += norm * m00; VT[base_r][0][1] += norm * m01; VT[base_r][0][2] += norm * m02;
+            VT[base_r][1][0] += norm * m01; VT[base_r][1][1] += norm * m11; VT[base_r][1][2] += norm * m12;
+            VT[base_r][2][0] += norm * m02; VT[base_r][2][1] += norm * m12; VT[base_r][2][2] += norm * m22;
+        }
+
         /**
          * @brief 3D Analytical Tensor Voting (ATV) CUDA kernel.
          * Writes one symmetric 3x3 tensor per voxel.
@@ -2633,7 +2770,7 @@ namespace tira {
 
         static void _tensorvote3_tk(float* output_field, const float* lambdas, const float* evec2, const float* evec0, 
             unsigned int s0, unsigned int s1, unsigned int s2, float sigma1, float sigma2, unsigned int power, unsigned int w,
-            bool STICK, bool PLATE, unsigned samples) {
+            bool STICK, bool PLATE, unsigned samples, bool BALL = true) {
 
             if (samples == TV3_SAMPLES_AUTO) samples = power + 2;       // exact for whole-number powers
 
@@ -2687,6 +2824,13 @@ namespace tira {
                 global_platevote3<<<blocks, threads>>>(gpuOut, gpuL, gpuV0, d_nb.d_ptr, d_nb.count, d_nb.used_const ? 1 : 0,
                     power, platenorm, (int)s0, (int)s1, (int)s2, samples, K0, K1);
             }
+            if (BALL) {
+                // Ball constants
+                const float b1 = 3.0f * sphere_integral3<float>(power) / float(2 * (2 * power + 3));
+                const float b2 = 3.0f / (float(2 * power + 1) * float(2 * power + 3));
+                global_ballvote3<<<blocks, threads>>>(gpuOut, gpuL, d_nb.d_ptr, d_nb.count, d_nb.used_const ? 1 : 0,
+                    power, sticknorm, (int)s0, (int)s1, (int)s2, b1, b2);
+            }
             HANDLE_ERROR(cudaDeviceSynchronize());
 
             // Copy back to host if needed
@@ -2707,10 +2851,12 @@ namespace tira {
          * @brief 3D tensor voting entry point for CUDA.
          * If lambdas_in is provided, it is treated as the precomputed eigenvalues array (3 floats per voxel).
          * Otherwise eigenvalues are computed from input_field on CPU as a fallback.
+         * stick, plate and ball select which votes are included. They have no effect when is_atv is true.
          */
         template <typename Type>
         static void tensorvote3(const Type* input_field, Type* output_field, unsigned int s0, unsigned int s1, unsigned int s2, 
-            float sigma, float sigma2, unsigned int w, unsigned int power, int device, bool stick, bool plate, unsigned samples, bool is_atv) {
+            float sigma, float sigma2, unsigned int w, unsigned int power, int device, bool stick, bool plate, unsigned samples, bool is_atv,
+            bool ball = true) {
 
             HANDLE_ERROR(cudaSetDevice(device));
 
@@ -2757,7 +2903,7 @@ namespace tira {
             }
             else {
                 _tensorvote3_tk(output_field, lambdas, largest_v, smallest_v, s0, s1, s2,
-                    sigma, sigma2, power, w, stick, plate, samples);
+                    sigma, sigma2, power, w, stick, plate, samples, ball);
             }
 
             delete[] lambdas;
