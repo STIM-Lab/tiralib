@@ -10,13 +10,13 @@
 #include <cmath>
 #include <vector>
 #include <boost/math/special_functions/beta.hpp>
-#include <boost/math/special_functions/hypergeometric_pFq.hpp>
 
 #define TV_PI 3.14159265358979323846
 #define TV_EPSILON 1e-12
 #ifndef TV3_MAX_CONST_NB
 #define TV3_MAX_CONST_NB 1536
 #endif
+#define TV3_SAMPLES_AUTO (~0u)      // 3D plate vote: use power + 2 samples (exact for whole-number powers)
 
 namespace tira {
 
@@ -1215,6 +1215,91 @@ namespace tira {
     }
 
     /**
+    * @brief Gauss hypergeometric function 2F1(-p, b; c; z) for whole-number p.
+    *
+    * Valid for c > b and 0 <= z <= 1. Every term of the sum is then positive, so no digits are
+    * lost to cancellation at large p (the usual alternating series fails above p = 40).
+    */
+    CUDA_CALLABLE static double hyp2f1_neg_p(const unsigned p, const double b, const double c, const double z) {
+        const double w = 1.0 - z;
+        double sum = 1.0;
+        double term = 1.0;
+
+        for (unsigned k = 0; k < p; ++k) {
+            const double k_d = static_cast<double>(k);
+            term *= z * static_cast<double>(p - k) * (c - b + k_d) / ((k_d + 1.0) * (c + k_d));
+            sum = sum * w + term;
+        }
+        return sum;
+    }
+
+    /**
+    * @brief Accumulate one closed-form 3D plate vote contribution into a tensor.
+    *
+    * This is the stick vote integrated over all stick directions perpendicular to the plate normal.
+    *
+    * @param m00..m22  Upper triangle of the 3x3 tensor accumulator (modified in place).
+    * @param d         Normalized direction between voter and receiver (zero at the voter's own voxel).
+    * @param c1        Gaussian weight for sigma1.
+    * @param c2        Gaussian weight for sigma2.
+    * @param n         Plate normal (smallest eigenvector), unit length. A zero vector casts no vote.
+    * @param power     Plate-vote power (refinement exponent).
+    * @param scale     Scale from eigenvalues at the voter.
+    * @param K0        Precomputed beta(1/2, power + 3/2).
+    * @param K1        Precomputed beta(1/2, power + 1/2).
+    */
+    template<typename Dir, typename Vec>
+    CUDA_CALLABLE void platevote3_accumulate_kernel(float& m00, float& m01, float& m02, float& m11, float& m12, float& m22,
+        const Dir& d, const float c1, const float c2, const Vec& n, const unsigned power, const float scale,
+        const double K0, const double K1)
+    {
+        // A zero-vector has no orientation and cannot vote
+        if (!(n.x * n.x + n.y * n.y + n.z * n.z > TV_EPSILON)) return;
+
+        // Part of d inside the plate plane. Its length a is not taken from sqrt(1 - h*h), which would be 1 for d = 0
+        const float h = n.x * d.x + n.y * d.y + n.z * d.z;
+        float xx = d.x - h * n.x;
+        float xy = d.y - h * n.y;
+        float xz = d.z - h * n.z;
+        float a = sqrtf(xx * xx + xy * xy + xz * xz);
+
+        // Unit vector x along that part, or any unit vector perpendicular to n when it vanishes
+        float len = a;
+        if (a < 3e-4f) {
+            a = 0.0f;
+            if (fabsf(n.z) < 0.9f) { xx = -n.y; xy = n.x;  xz = 0.0f; }     // z cross n
+            else                   { xx = 0.0f; xy = -n.z; xz = n.y;  }     // x cross n
+            len = sqrtf(xx * xx + xy * xy + xz * xz);
+        }
+        xx /= len; xy /= len; xz /= len;
+
+        // y = n cross x completes the basis of the plate plane
+        const float yx = n.y * xz - n.z * xy;
+        const float yy = n.z * xx - n.x * xz;
+        const float yz = n.x * xy - n.y * xx;
+
+        // Reflected x
+        const float rx = xx - 2.0f * a * d.x;
+        const float ry = xy - 2.0f * a * d.y;
+        const float rz = xz - 2.0f * a * d.z;
+
+        // Integrals over the stick directions
+        double a2 = double(a) * double(a);
+        if (a2 > 1.0) a2 = 1.0;
+        double a2p = 1.0;
+        for (unsigned i = 0; i < power; ++i) a2p *= a2;
+        const double J0 = 0.5 * TV_PI * hyp2f1_neg_p(power, 1.5, 2.0, a2);
+        const double J1 = TV_PI * hyp2f1_neg_p(power, 0.5, 1.0, a2);
+        const double X = c1 * J0 + c2 * a2p * K0;
+        const double Y = c1 * J1 + c2 * a2p * K1;
+
+        const float tr = scale * float(X);
+        const float ty = scale * float(Y - X);
+        m00 += tr * rx * rx + ty * yx * yx; m01 += tr * rx * ry + ty * yx * yy; m02 += tr * rx * rz + ty * yx * yz;
+        m11 += tr * ry * ry + ty * yy * yy; m12 += tr * ry * rz + ty * yy * yz; m22 += tr * rz * rz + ty * yz * yz;
+    }
+
+    /**
      * CPU namespace contains functions that are run completely on the host. All input and output pointers
      * are allocated on the host.
      */
@@ -1549,109 +1634,21 @@ namespace tira {
         }
 
         /**
-         * @brief Closed-form 3D plate vote from a single neighbor direction.
-         *
-         * Uses hypergeometric and beta integrals to analytically integrate
-         * stick votes around a plate normal.
-         *
-         * @param dn     Normalized direction from voter to receiver.
-         * @param c1     Gaussian weight for sigma1 (exponential term).
-         * @param c2     Gaussian weight for sigma2 (exponential term).
-         * @param power  Plate-vote power (refinement exponent).
-         * @param evec0  Plate normal (smallest eigenvector).
-         * @param K0     Precomputed beta integral for J0-like term.
-         * @param K1     Precomputed beta integral for J1-like term.
-         * @return       3x3 plate vote tensor contribution.
-         */
-        inline glm::mat3 tk_plate_analytic(const glm::vec3& dn, float c1, float c2, unsigned power,
-        const glm::vec3& evec0, double K0, double K1) {
-
-            // Building the local coordinate system (rotate so that plate normal aligns with z-axis)
-            glm::vec3 u, v;
-            if (std::fabs(evec0.z) < 0.999f)                            // if evec0 is not aligned with z
-                u = glm::normalize(glm::cross(glm::vec3(0.0f, 0.0f, 1.0f), evec0));
-            else                                                        // if evec0 is already aligned with z, cross with x
-                u = glm::normalize(glm::cross(glm::vec3(1.0f, 0.0f, 0.0f), evec0));
-            v = glm::cross(evec0, u);
-
-            const glm::mat3 Z(u, v, evec0);                             // rotation matrix to align plate normal with z-axis
-            const glm::mat3 Z_trans = glm::transpose(Z);
-
-            const glm::vec3 d_local = Z_trans * dn;                     // now d is aligned with z axis
-            const float dx = d_local.x, dy = d_local.y, dz = d_local.z;
-
-            // Calculate the length and angle of the reflected direction matrix on XY plane
-            const float alpha = std::sqrt(dx * dx + dy * dy);
-            const float a2 = alpha * alpha;
-            const float phi = std::atan2(dy, dx);                       // angle of projection in the local xy plane
-
-            // Compute beta and hypergeometric integrals
-            const double p_d = static_cast<double>(power);
-            const double a2_d = std::min(static_cast<double>(a2), 1.0);
-            const double J0 = 0.5 * TV_PI * boost::math::hypergeometric_pFq(std::vector<double>{ -p_d, 1.5 },
-                std::vector<double>{ 2.0 }, a2_d);
-            const double J1 = TV_PI * boost::math::hypergeometric_pFq(std::vector<double>{ -p_d, 0.5 },
-                std::vector<double>{ 1.0 }, a2_d);
-
-            // Terms in the rotated frame
-            glm::mat3 A(0.0f), B(0.0f);
-            const float tmp_a2 = 1.0f - 2.0f * a2;
-
-            A[0][0] = (tmp_a2 * tmp_a2) * static_cast<float>(J0);
-            A[0][2] = -2.0f * alpha * dz * tmp_a2 * static_cast<float>(J0);
-            A[2][0] = -2.0f * alpha * dz * tmp_a2 * static_cast<float>(J0);
-            A[1][1] = static_cast<float>(J1 - J0);
-            A[2][2] = 4.0f * a2 * (dz * dz) * static_cast<float>(J0);
-
-            const float a2p = std::pow(a2, static_cast<float>(power));
-
-            B[0][0] = a2p * (tmp_a2 * tmp_a2) * static_cast<float>(K0);
-            B[0][2] = -2.0f * alpha * a2p * dz * tmp_a2 * static_cast<float>(K0);
-            B[2][0] = -2.0f * alpha * a2p * dz * tmp_a2 * static_cast<float>(K0);
-            B[1][1] = a2p * static_cast<float>(K1 - K0);
-            B[2][2] = 4.0f * a2p * a2 * (dz * dz) * static_cast<float>(K0);
-
-            // Initial coordinate system was rotated so the plate normal aligns with the z-axis
-            // Build the rotation matrix around Z axis by +/- phi to rotate back to original coordinates
-            glm::mat3 Rz(0.0f);
-            const float cph = std::cos(phi), sph = std::sin(phi);
-            Rz[0][0] = cph;   Rz[0][1] = -sph;
-            Rz[1][0] = sph;   Rz[1][1] = cph;
-            Rz[2][2] = 1.0f;
-            const glm::mat3 Rz_rev = glm::transpose(Rz);
-
-            // Rotate back to original coordinates in the local frame
-            const glm::mat3 term_a = Rz_rev * A * Rz;
-            const glm::mat3 term_b = Rz_rev * B * Rz;
-
-            // Rotate from local back to global frame
-            const glm::mat3 term_a_global = Z * term_a * Z_trans;
-            const glm::mat3 term_b_global = Z * term_b * Z_trans;
-
-            // Combine
-            glm::mat3 PlateVote(0.0f);
-            PlateVote[0] = c1 * term_a_global[0] + c2 * term_b_global[0];
-            PlateVote[1] = c1 * term_a_global[1] + c2 * term_b_global[1];
-            PlateVote[2] = c1 * term_a_global[2] + c2 * term_b_global[2];
-            return PlateVote;
-        }
-
-        /**
          * @brief Numerical 3D plate vote via sampled stick integration.
          *
-         * Integrates stick votes on a great circle around the plate normal
-         * to approximate a plate vote tensor.
+         * Sums stick votes at evenly spaced directions around the plate normal.
+         * power + 2 samples are exact (up to rounding) for whole-number powers.
          *
          * @param dn       Direction from voter to receiver.
          * @param c1       Gaussian weight for sigma1 (exponential term).
          * @param c2       Gaussian weight for sigma2 (exponential term).
          * @param power    Plate-vote power (refinement exponent).
          * @param evec0    Plate normal (smallest eigenvector).
-         * @param samples  Number of angular samples for integration.
-         * @return         Approximate 3x3 plate vote tensor.
+         * @param samples  Number of angular samples (power + 2 is exact, more is not needed).
+         * @return         3x3 plate vote tensor.
          */
         inline glm::mat3 tk_plate_numerical(const glm::vec3& dn, const float c1, const float c2, unsigned power,
-        const glm::vec3& evec0, unsigned samples = 20) {
+        const glm::vec3& evec0, const unsigned samples) {
 
             // A zero-vector has no orientation and cannot vote
             const float evec_n2 = evec0.x * evec0.x + evec0.y * evec0.y + evec0.z * evec0.z;
@@ -1710,7 +1707,7 @@ namespace tira {
          * @param s1       Volume size along second dimension.
          * @param s2       Volume size along third dimension.
          * @param x        Receiver voxel index (x0, x1, x2).
-         * @param samples  >0 for numerical integration, 0 for analytic form.
+         * @param samples  0 for the closed form, >0 for that many samples (power + 2 is exact).
          * @return         3x3 plate vote tensor at the receiver.
          */
         inline glm::mat3 tk_platevote(const float* L, const glm::vec3* Q_small, const std::vector<Neighbor3D>& NB, const unsigned power,
@@ -1738,13 +1735,15 @@ namespace tira {
                 const float l1 = L[base3 + 1];
                 float scale = std::copysign(std::abs(l1) - std::abs(l0), l1);
 
-                glm::mat3 V;
-                if (samples > 0)
-                    // Numerical integration of stick votes to form a plate vote
-                    V = tk_plate_numerical(n.d, n.c1, n.c2, power, evec0, samples);
-                else
-                    // Analytical closed form solution from direction d
-                    V = tk_plate_analytic(n.d, n.c1, n.c2, power, evec0, K0, K1);
+                // Closed form, added straight to the upper triangle
+                if (samples == 0) {
+                    platevote3_accumulate_kernel(Receiver[0][0], Receiver[0][1], Receiver[0][2],
+                        Receiver[1][1], Receiver[1][2], Receiver[2][2], n.d, n.c1, n.c2, evec0, power, scale, K0, K1);
+                    continue;
+                }
+
+                // Numerical integration of stick votes to form a plate vote
+                const glm::mat3 V = tk_plate_numerical(n.d, n.c1, n.c2, power, evec0, samples);
 
                 // Accumulate only upper triangle to enforce symmetry
                 Receiver[0][0] += scale * V[0][0]; Receiver[0][1] += scale * V[0][1];
@@ -1777,12 +1776,15 @@ namespace tira {
          * @param s2        Volume size along third dimension.
          * @param STICK     If true, include stick votes.
          * @param PLATE     If true, include plate votes.
-         * @param samples   Samples for numerical plate (0 = analytic).
+         * @param samples   Plate samples: 0 = closed form, TV3_SAMPLES_AUTO = power + 2.
+         *                  power + 2 samples are exact for whole-number powers.
          */
         inline void tensorvote_tk(glm::mat3* VT, const float* L, const glm::vec3* Q_large, const glm::vec3* Q_small,
         glm::vec2 sigma, unsigned int power, const unsigned w, const unsigned s0, const unsigned s1, const unsigned s2,
-        const bool STICK = true, const bool PLATE = true, const unsigned samples = 20) {
-            
+        const bool STICK = true, const bool PLATE = true, unsigned samples = TV3_SAMPLES_AUTO) {
+
+            if (samples == TV3_SAMPLES_AUTO) samples = power + 2;       // exact for whole-number powers
+
             // Pre-compute the neighbor offsets and Gaussian factors once for (w, sigmas)
             const auto NB = build_neighbors3d((int)w, sigma);
 
@@ -1819,12 +1821,13 @@ namespace tira {
          * @param s2        Volume size along third dimension.
          * @param STICK     If true, include stick votes.
          * @param PLATE     If true, include plate votes.
-         * @param samples   Samples for numerical plate (0 = analytic).
+         * @param samples   Plate samples: 0 = closed form, TV3_SAMPLES_AUTO = power + 2.
+         *                  power + 2 samples are exact for whole-number powers.
          * @param is_atv    If true, use analytical tensor voting instead of TK.
          */
         inline void tensorvote3(glm::mat3* VT, const glm::mat3* Vin,
         glm::vec2 sigma, unsigned int power, const unsigned w, const unsigned s0, const unsigned s1, const unsigned s2,
-        const bool stick = true, const bool plate = true, const unsigned samples = 20, const bool is_atv = false) {
+        const bool stick = true, const bool plate = true, const unsigned samples = TV3_SAMPLES_AUTO, const bool is_atv = false) {
             const size_t n_voxels = size_t(s0 * s1 * s2);
 
             float* lambdas = tira::cpu::evals3_symmetric<float>(reinterpret_cast<const float*>(Vin), n_voxels);
@@ -2367,20 +2370,6 @@ namespace tira {
             dn.used_const = false;
         }
 
-        __device__ static inline double hyp2f1_neg_p_device(const unsigned int p, const double b, const double c, const double z) {
-            double sum = 1.0;
-            double term = 1.0;
-            const double p_d = static_cast<double>(p);
-
-            for (unsigned int k = 0; k < p; ++k) {
-                double k_d = static_cast<double>(k);
-                double ratio = ((-p_d + k_d) * (b + k_d)) / ((k_d + 1.0) * (c + k_d));
-                term *= ratio * z;
-                sum += term;
-            }
-            return sum;
-        }
-
         __device__ __forceinline__ float3 cross3(const float3 a, const float3 b) {
             return make_float3(a.y*b.z - a.z*b.y, a.z*b.x - a.x*b.z, a.x*b.y - a.y*b.x);
         }
@@ -2490,108 +2479,6 @@ namespace tira {
             m11 += scale_w * v11; m12 += scale_w * v12; m22 += scale_w * v22;
         }
 
-        __device__ static inline void plate3_analytical_device(float& m00, float& m01, float& m02, float& m11, float& m12, float& m22,
-            const float3 dn, const float c1, const float c2, const float3 evec0, float scale, const unsigned power, const double K0_d, const double K1_d)
-        {
-            // A zero-vector has no orientation and cannot vote
-            const float evec_len2 = evec0.x * evec0.x + evec0.y * evec0.y + evec0.z * evec0.z;
-            if (!(evec_len2 > TV_EPSILON)) return;
-
-            // Normalize evec0 -> n (float3)
-            const float invn = rsqrtf(evec_len2);
-            const float3 n = make_float3(evec0.x * invn, evec0.y * invn, evec0.z * invn);
-
-            // Build orthonormal basis (u, v) spanning plane orthogonal to n
-            const float3 a = (fabsf(n.z) < 0.999f) ? make_float3(0.0f, 0.0f, 1.0f) : make_float3(1.0f, 0.0f, 0.0f);
-            const float3 u = normalize3(cross3(a, n));
-            const float3 v = cross3(n, u);
-
-            // Rotation matrix Z = [u v n], so Zt = transpose(Z)
-            const float Zt_00 = u.x, Zt_01 = u.y, Zt_02 = u.z;
-            const float Zt_10 = v.x, Zt_11 = v.y, Zt_12 = v.z;
-            const float Zt_20 = n.x, Zt_21 = n.y, Zt_22 = n.z;
-
-            // Rotate d into local frame
-            const float dx = dn.x * Zt_00 + dn.y * Zt_01 + dn.z * Zt_02;
-            const float dy = dn.x * Zt_10 + dn.y * Zt_11 + dn.z * Zt_12;
-            const float dz = dn.x * Zt_20 + dn.y * Zt_21 + dn.z * Zt_22;
-
-            // Calculate local angles
-            const float alpha = sqrtf(dx * dx + dy * dy);
-            const float a2 = alpha * alpha;
-            const double a2_d = fminf(static_cast<double>(a2), 1.0); // prevent issues with hyp2f1
-            const float phi = atan2f(dy, dx);
-
-            // Compute beta and hypergeometric integrals
-            const double J0 = 0.5 * TV_PI * hyp2f1_neg_p_device(power, 1.5, 2.0, a2_d);
-            const double J1 = TV_PI * hyp2f1_neg_p_device(power, 0.5, 1.0, a2_d);
-
-            // Terms in the rotated frame (A, B)
-            const float tmp_a2 = 1.0f - 2.0f * a2;
-
-            const float A00 = (tmp_a2 * tmp_a2) * static_cast<float>(J0);
-            const float A02 = -2.0f * alpha * dz * tmp_a2 * static_cast<float>(J0);
-            const float A11 = static_cast<float>(J1 - J0);
-            const float A20 = A02;
-            const float A22 = 4.0f * a2 * (dz * dz) * static_cast<float>(J0);
-
-            const float a2p = powf(a2, static_cast<float>(power));
-            const float K0 = static_cast<float>(K0_d);
-            const float K1 = static_cast<float>(K1_d);
-
-            const float B00 = a2p * (tmp_a2 * tmp_a2) * K0;
-            const float B02 = -2.0f * alpha * dz * tmp_a2 * a2p * K0;
-            const float B11 = a2p * (K1 - K0);
-            const float B22 = 4.0f * a2 * (dz * dz) * a2p * K0;
-
-            // Rotate back around Z by phi
-            float cph, sph;
-            sincosf(phi, &sph, &cph);
-
-            const float ta00 = cph * cph * A00 + sph * sph * A11;
-            const float ta01 = cph * sph * (A00 - A11);
-            const float ta02 = cph * A02;
-            const float ta11 = sph * sph * A00 + cph * cph * A11;
-            const float ta12 = sph * A02;
-            const float ta22 = A22;
-
-            const float tb00 = cph * cph * B00 + sph * sph * B11;
-            const float tb01 = cph * sph * (B00 - B11);
-            const float tb02 = cph * B02;
-            const float tb11 = sph * sph * B00 + cph * cph * B11;
-            const float tb12 = sph * B02;
-            const float tb22 = B22;
-
-            // Combine terms in local frame
-            const float V_loc_00 = c1 * ta00 + c2 * tb00;
-            const float V_loc_01 = c1 * ta01 + c2 * tb01;
-            const float V_loc_02 = c1 * ta02 + c2 * tb02;
-            const float V_loc_11 = c1 * ta11 + c2 * tb11;
-            const float V_loc_12 = c1 * ta12 + c2 * tb12;
-            const float V_loc_22 = c1 * ta22 + c2 * tb22;
-
-            // Final rotation: V_global = Z * V_local * Zt, with Z columns (u, v, n)
-            const float T00 = u.x * V_loc_00 + v.x * V_loc_01 + n.x * V_loc_02;
-            const float T01 = u.x * V_loc_01 + v.x * V_loc_11 + n.x * V_loc_12;
-            const float T02 = u.x * V_loc_02 + v.x * V_loc_12 + n.x * V_loc_22;
-
-            const float T10 = u.y * V_loc_00 + v.y * V_loc_01 + n.y * V_loc_02;
-            const float T11 = u.y * V_loc_01 + v.y * V_loc_11 + n.y * V_loc_12;
-            const float T12 = u.y * V_loc_02 + v.y * V_loc_12 + n.y * V_loc_22;
-
-            const float T20 = u.z * V_loc_00 + v.z * V_loc_01 + n.z * V_loc_02;
-            const float T21 = u.z * V_loc_01 + v.z * V_loc_11 + n.z * V_loc_12;
-            const float T22 = u.z * V_loc_02 + v.z * V_loc_12 + n.z * V_loc_22;
-
-            // Accumulate (T * Zt) * scale, using Zt columns (u, v, n)
-            m00 += scale * (T00 * u.x + T01 * v.x + T02 * n.x);
-            m01 += scale * (T00 * u.y + T01 * v.y + T02 * n.y);
-            m02 += scale * (T00 * u.z + T01 * v.z + T02 * n.z);
-            m11 += scale * (T10 * u.y + T11 * v.y + T12 * n.y);
-            m12 += scale * (T10 * u.z + T11 * v.z + T12 * n.z);
-            m22 += scale * (T20 * u.z + T21 * v.z + T22 * n.z);
-        }
-        
         __global__ static void global_platevote3(glm::mat3* VT, const float* L, const float* Q_small, const DeviceNeighbor3D* d_neigbors_glob,
             int nb_count, int usedConst, unsigned int power, float norm, int s0, int s1, int s2, unsigned samples, double K0_d, double K1_d) {
             int x2 = blockDim.x * blockIdx.x + threadIdx.x;
@@ -2624,13 +2511,13 @@ namespace tira {
                 // Eigenvector at voter in spherical angles
                 const float3 evec0 = make_float3(Q_small[b3 + 0u], Q_small[b3 + 1u], Q_small[b3 + 2u]);
 
-                // Numerical integration
-                if (samples > 0)
+                // Closed form (samples == 0) or numerical integration (power + 2 samples are exact)
+                if (samples == 0)
+                    platevote3_accumulate_kernel(m00, m01, m02, m11, m12, m22,
+                        nb.d, nb.c1, nb.c2, evec0, power, scale, K0_d, K1_d);
+                else
                     plate3_numerical_device(m00, m01, m02, m11, m12, m22,
                         nb.d, nb.c1, nb.c2, power, evec0, scale, samples);
-                else
-                    plate3_analytical_device(m00, m01, m02, m11, m12, m22,
-                        nb.d, nb.c1, nb.c2, evec0, scale, power, K0_d, K1_d);
             }
             // Write back to VT
             VT[base_r][0][0] += norm * m00; VT[base_r][0][1] += norm * m01; VT[base_r][0][2] += norm * m02;
@@ -2747,6 +2634,8 @@ namespace tira {
         static void _tensorvote3_tk(float* output_field, const float* lambdas, const float* evec2, const float* evec0, 
             unsigned int s0, unsigned int s1, unsigned int s2, float sigma1, float sigma2, unsigned int power, unsigned int w,
             bool STICK, bool PLATE, unsigned samples) {
+
+            if (samples == TV3_SAMPLES_AUTO) samples = power + 2;       // exact for whole-number powers
 
             const size_t n_voxels = (size_t)s0 * (size_t)s1 * (size_t)s2;
             const size_t out_bytes = sizeof(glm::mat3) * n_voxels;
